@@ -1,0 +1,171 @@
+name: PZ2 CI and dApp deployment
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: Practical/PZ2
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Install dependencies
+        run: |
+          git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm ci --include=optional
+
+      - name: Compile and typecheck
+        run: |
+          npx hardhat compile
+          npx tsc --noEmit
+
+      - name: Automated tests
+        run: npx hardhat test
+
+      - name: Coverage
+        run: |
+          forge coverage --report summary --report lcov \
+            --no-match-coverage '(\.t\.sol$|Counter\.sol$|node_modules/)'
+
+      - name: Check coverage thresholds
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          targets = {
+              "PaymentToken.sol",
+              "ReputationRegistry.sol",
+              "ServiceEscrow.sol",
+          }
+          seen = set()
+
+          for record in Path("lcov.info").read_text().split("end_of_record"):
+              values = dict(
+                  line.split(":", 1)
+                  for line in record.splitlines()
+                  if ":" in line
+              )
+              name = Path(values.get("SF", "")).name
+              if name not in targets:
+                  continue
+
+              seen.add(name)
+              for metric, found, hit in [
+                  ("Lines", "LF", "LH"),
+                  ("Branches", "BRF", "BRH"),
+              ]:
+                  total = int(values.get(found, 0))
+                  covered = int(values.get(hit, 0))
+                  assert total > 0
+                  percent = 100 * covered / total
+                  print(f"{name}: {metric} {percent:.2f}%")
+                  assert percent >= 90
+
+          assert seen == targets
+          PY
+
+      - name: Install Slither
+        run: python -m pip install slither-analyzer==0.11.6
+
+      - name: Static security analysis
+        run: |
+          slither . --compile-force-framework foundry \
+            --filter-paths 'node_modules|\.t\.sol|Counter\.sol' \
+            --json "$RUNNER_TEMP/slither.json" || true
+
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          data = json.loads(
+              (Path(os.environ["RUNNER_TEMP"]) / "slither.json").read_text()
+          )
+          assert data["success"], data.get("error")
+
+          findings = data["results"]["detectors"]
+          allowed = {
+              "createDeal",
+              "markDelivered",
+              "refundExpired",
+              "completeAfterReview",
+              "openDispute",
+          }
+
+          for finding in findings:
+              names = {
+                  e["name"].split("(")[0]
+                  for e in finding["elements"]
+                  if e.get("type") == "function"
+              }
+              print(finding["check"], sorted(names))
+              assert finding["check"] == "timestamp"
+              assert names and names <= allowed
+
+          assert len(findings) <= 5
+          print("Security analysis completed")
+          PY
+
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pz2-verification
+          path: |
+            Practical/PZ2/lcov.info
+            ${{ runner.temp }}/slither.json
+
+      - name: Prepare dApp
+        run: |
+          mkdir -p dapp/vendor
+          cp node_modules/ethers/dist/ethers.min.js dapp/vendor/
+          test -f dapp/deployments/11155111.json
+          test -f dapp/index.html
+
+      - name: Upload Pages artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: Practical/PZ2/dapp
+
+  deploy:
+    needs: checks
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    permissions:
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy dApp
+        id: deployment
+        uses: actions/deploy-pages@v4
